@@ -1,0 +1,145 @@
+# Every check of the plugin, on every supported version, on GitHub's own Linux machines.
+# It uses no secrets and may only read the repository.
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+# A new push cancels the older run of the same branch.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.version }}, PHP ${{ matrix.php }}, ${{ matrix.database }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Each version on the lowest PHP it accepts.
+          - { version: '4.5', branch: MOODLE_405_STABLE, php: '8.1', database: pgsql }
+          - { version: '4.5', branch: MOODLE_405_STABLE, php: '8.1', database: mariadb }
+          - { version: '5.1', branch: MOODLE_501_STABLE, php: '8.2', database: pgsql }
+          - { version: '5.1', branch: MOODLE_501_STABLE, php: '8.2', database: mariadb }
+          - { version: '5.2', branch: MOODLE_502_STABLE, php: '8.3', database: pgsql }
+          - { version: '5.2', branch: MOODLE_502_STABLE, php: '8.3', database: mariadb }
+          - { version: '5.3', branch: MOODLE_503_STABLE, php: '8.3', database: pgsql }
+          - { version: '5.3', branch: MOODLE_503_STABLE, php: '8.3', database: mariadb }
+          - { version: '5.3', branch: MOODLE_503_STABLE, php: '8.3', database: mysqli }
+          # The highest PHP that 5.3 accepts.
+          - { version: '5.3', branch: MOODLE_503_STABLE, php: '8.4', database: pgsql }
+          # 5.0 lies inside the supported range of version.php, so it is tested once.
+          - { version: '5.0', branch: MOODLE_500_STABLE, php: '8.2', database: pgsql }
+
+    services:
+      postgres:
+        image: ${{ matrix.database == 'pgsql' && 'postgres:17' || '' }}
+        env:
+          POSTGRES_USER: 'postgres'
+          POSTGRES_HOST_AUTH_METHOD: 'trust'
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 3
+
+      mariadb:
+        image: ${{ matrix.database == 'mariadb' && 'mariadb:11.4' || '' }}
+        env:
+          MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: '1'
+          MARIADB_CHARACTER_SET_SERVER: 'utf8mb4'
+          MARIADB_COLLATION_SERVER: 'utf8mb4_unicode_ci'
+        ports:
+          - 3306:3306
+        options: --health-cmd="healthcheck.sh --connect --innodb_initialized" --health-interval 10s --health-timeout 5s --health-retries 3
+
+      mysql:
+        image: ${{ matrix.database == 'mysqli' && 'mysql:8.4' || '' }}
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
+        ports:
+          - 3306:3306
+        options: --health-cmd="mysqladmin ping -h 127.0.0.1" --health-interval 10s --health-timeout 5s --health-retries 10
+
+    steps:
+      - name: Check out the plugin
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: plugin
+          persist-credentials: false
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ matrix.php }}
+          ini-values: max_input_vars=5000, opcache.enable_cli=1, opcache.jit=disable
+          coverage: none
+
+      - name: Get moodle-plugin-ci
+        run: |
+          composer create-project -n --no-dev --prefer-dist moodlehq/moodle-plugin-ci ci 4.5.13
+          echo $(cd ci/bin; pwd) >> $GITHUB_PATH
+          echo $(cd ci/vendor/bin; pwd) >> $GITHUB_PATH
+          sudo locale-gen en_AU.UTF-8
+          echo "NVM_DIR=$HOME/.nvm" >> $GITHUB_ENV
+
+      - name: Install the site and the plugin
+        run: moodle-plugin-ci install --plugin ./plugin --db-host=127.0.0.1
+        env:
+          DB: ${{ matrix.database }}
+          MOODLE_BRANCH: ${{ matrix.branch }}
+
+      - name: phplint
+        if: ${{ !cancelled() }}
+        run: moodle-plugin-ci phplint
+
+      # The command itself always succeeds, so its output decides.
+      - name: phpmd
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          moodle-plugin-ci phpmd --rules="$GITHUB_WORKSPACE/plugin/.github/phpmd.xml" | tee phpmd.log
+          if grep -qE 'VIOLATION|ERROR' phpmd.log; then
+            echo 'phpmd reported findings.'
+            exit 1
+          fi
+
+      - name: phpcs
+        if: ${{ !cancelled() }}
+        run: moodle-plugin-ci phpcs --max-warnings 0
+
+      - name: phpdoc
+        if: ${{ !cancelled() }}
+        run: moodle-plugin-ci phpdoc --max-warnings 0
+
+      - name: validate
+        if: ${{ !cancelled() }}
+        run: moodle-plugin-ci validate
+
+      - name: savepoints
+        if: ${{ !cancelled() }}
+        run: moodle-plugin-ci savepoints
+
+      - name: mustache
+        if: ${{ !cancelled() }}
+        run: moodle-plugin-ci mustache
+
+      - name: grunt
+        if: ${{ !cancelled() }}
+        run: moodle-plugin-ci grunt --max-lint-warnings 0
+
+      - name: PHPUnit
+        if: ${{ !cancelled() }}
+        run: moodle-plugin-ci phpunit --fail-on-warning
+
+      - name: Behat
+        if: ${{ !cancelled() }}
+        run: moodle-plugin-ci behat --profile chrome
+
+      - name: Mark a cancelled run as failed
+        if: ${{ cancelled() }}
+        run: exit 1

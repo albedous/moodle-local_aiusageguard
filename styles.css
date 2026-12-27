@@ -1,0 +1,61 @@
+/* The monthly report of local_aiusageguard. */
+
+.local_aiusageguard-paused {
+    margin-bottom: 1rem;
+}
+
+.local_aiusageguard-summary {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1rem 2.5rem;
+    margin: 1rem 0 1.5rem;
+}
+
+.local_aiusageguard-figure dt {
+    font-weight: normal;
+}
+
+.local_aiusageguard-figure dd {
+    margin: 0;
+    font-size: 1.5rem;
+    font-weight: bold;
+}
+
+.local_aiusageguard-tablewrap {
+    overflow-x: auto;
+}
+
+.local_aiusageguard-table .local_aiusageguard-number {
+    text-align: end;
+    white-space: nowrap;
+}
+
+/* On a narrow screen the table scrolls sideways, so that a name is not broken into many short lines. */
+.local_aiusageguard-table th[scope="row"] {
+    min-width: 11rem;
+}
+
+.local_aiusageguard-table .local_aiusageguard-state {
+    white-space: nowrap;
+}
+
+/* The state of a limit is always written in words. The colour of the line beside the words only repeats it. */
+.local_aiusageguard-state {
+    display: inline-block;
+    padding-inline-start: 0.5rem;
+    border-inline-start: 0.35rem solid;
+    font-size: 1rem;
+    font-weight: bold;
+}
+
+.local_aiusageguard-state-within {
+    border-color: #357a32;
+}
+
+.local_aiusageguard-state-close {
+    border-color: #a6670e;
+}
+
+.local_aiusageguard-state-reached {
+    border-color: #ca3120;
+}

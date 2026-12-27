@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<XMLDB PATH="local/aiusageguard/db" VERSION="2026122700" COMMENT="XMLDB file for the AI Usage Guard plugin"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:noNamespaceSchemaLocation="../../../lib/xmldb/xmldb.xsd"
+>
+  <TABLES>
+    <TABLE NAME="local_aiusageguard_alert" COMMENT="The alerts already sent. It holds no data about any user.">
+      <FIELDS>
+        <FIELD NAME="id" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="true"/>
+        <FIELD NAME="month" TYPE="int" LENGTH="6" NOTNULL="true" SEQUENCE="false" COMMENT="The month as year and month, for example 202612."/>
+        <FIELD NAME="scope" TYPE="char" LENGTH="10" NOTNULL="true" SEQUENCE="false" COMMENT="site or course."/>
+        <FIELD NAME="courseid" TYPE="int" LENGTH="10" NOTNULL="true" DEFAULT="0" SEQUENCE="false" COMMENT="0 for the site."/>
+        <FIELD NAME="threshold" TYPE="int" LENGTH="3" NOTNULL="true" SEQUENCE="false" COMMENT="80 or 100."/>
+        <FIELD NAME="limitvalue" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false" COMMENT="The limit at the time."/>
+        <FIELD NAME="timecreated" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false"/>
+      </FIELDS>
+      <KEYS>
+        <KEY NAME="primary" TYPE="primary" FIELDS="id"/>
+      </KEYS>
+      <INDEXES>
+        <INDEX NAME="month-scope-courseid-threshold-limitvalue" UNIQUE="true" FIELDS="month, scope, courseid, threshold, limitvalue"/>
+      </INDEXES>
+    </TABLE>
+    <TABLE NAME="local_aiusageguard_choice" COMMENT="The AI choices of activities, kept through a pause. It holds no data about any user.">
+      <FIELDS>
+        <FIELD NAME="id" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="true"/>
+        <FIELD NAME="cmid" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false" COMMENT="The course module."/>
+        <FIELD NAME="enabledaiactions" TYPE="text" NOTNULL="true" SEQUENCE="false" COMMENT="The value of course_modules.enabledaiactions before the pause."/>
+      </FIELDS>
+      <KEYS>
+        <KEY NAME="primary" TYPE="primary" FIELDS="id"/>
+      </KEYS>
+      <INDEXES>
+        <INDEX NAME="cmid" UNIQUE="true" FIELDS="cmid"/>
+      </INDEXES>
+    </TABLE>
+  </TABLES>
+</XMLDB>

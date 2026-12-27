@@ -1,0 +1,49 @@
+#!/bin/bash
+#
+# bin/package: the ZIP of a release, built from the committed files.
+#
+# It writes dist/local_aiusageguard-<release>.zip with one top folder, aiusageguard/, ready for
+# the plugin installer. It needs only Git, and runs on the Bash that macOS ships (3.2).
+#
+# Copyright 2026 Albedous Infosystem Pvt Ltd
+#
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU General Public License as published by the Free Software
+# Foundation, either version 3 of the License, or (at your option) any later
+# version. It is distributed WITHOUT ANY WARRANTY. See the file LICENSE.
+
+set -u
+set -o pipefail
+
+fail() {
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+
+[ "$#" -eq 0 ] || fail 'bin/package takes no arguments.'
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.." || fail 'The folder of the repository could not be opened.'
+
+command -v git >/dev/null 2>&1 \
+    || fail 'Git is not installed. Install the Xcode command line tools with "xcode-select --install", then run this command again.'
+status="$(git status --porcelain)" || fail 'This folder is not a Git repository.'
+[ -z "$status" ] \
+    || fail "There are uncommitted changes. Commit them or move them away, then run this command again:
+${status}"
+
+release="$(sed -n "s/^\$plugin->release *= *'\([0-9A-Za-z._-]*\)';.*/\1/p" version.php)"
+[ -n "$release" ] || fail 'No release number was found in version.php.'
+
+mkdir -p dist || fail 'The folder dist could not be made.'
+zip="dist/local_aiusageguard-${release}.zip"
+
+# Everything that is committed, without what only the repository needs.
+git archive --format=zip --prefix=aiusageguard/ -o "$zip" HEAD -- . \
+    ':(exclude).github' \
+    ':(exclude)bin' \
+    ':(exclude)docs' \
+    ':(exclude)CLAUDE.md' \
+    ':(exclude).env.example' \
+    || fail 'The ZIP could not be written.'
+
+printf 'Written: %s\n' "$zip"

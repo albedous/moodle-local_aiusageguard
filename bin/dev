@@ -1,0 +1,614 @@
+#!/bin/bash
+#
+# bin/dev: a local test site for the plugin local_aiusageguard.
+#
+# It needs only Docker and Git, and runs on the Bash that macOS ships (3.2).
+# The code of the site and of moodle-docker is fetched into ~/Projects/moodle-dev
+# (change the folder with ALB_DEV_HOME). This repository is mounted into the
+# site, never copied.
+#
+# Copyright 2026 Albedous Infosystem Pvt Ltd
+#
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU General Public License as published by the Free Software
+# Foundation, either version 3 of the License, or (at your option) any later
+# version. It is distributed WITHOUT ANY WARRANTY. See the file LICENSE.
+
+set -u
+set -o pipefail
+
+# ---------------------------------------------------------------------------
+# Fixed values
+# ---------------------------------------------------------------------------
+
+# moodle-docker, pinned to one commit (main, 19 October 2026).
+MOODLE_DOCKER_REPO='https://github.com/moodlehq/moodle-docker.git'
+MOODLE_DOCKER_COMMIT='f0583ec8b00ebdefef51c99f15cd37e19299a998'
+
+CORE_REPO='https://github.com/moodle/moodle.git'
+VERSIONS='4.5, 5.1, 5.2 or 5.3'
+
+# The one combination that every supported version accepts
+# (admin/environment.xml of each branch, read on 26 December 2026).
+PHP_VERSION='8.3'
+PGSQL_VERSION='17'
+MARIADB_VERSION='11.4'
+
+WEB_PORT='8000'
+SITE_URL="http://localhost:${WEB_PORT}"
+ADMIN_USER='admin'
+PLUGIN_COMPONENT='local_aiusageguard'
+PLUGIN_PATH='local/aiusageguard'
+PROJECT_PREFIX='aiusageguard'
+
+# Free space wanted on this computer: to fetch something new, and to start.
+FETCH_FREE_GB=5
+START_FREE_GB=1
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+DEV_HOME="${ALB_DEV_HOME:-$HOME/Projects/moodle-dev}"
+DOCKER_DIR="${DEV_HOME}/moodle-docker"
+LOG_DIR="${DEV_HOME}/logs"
+STATE_FILE="${DEV_HOME}/${PROJECT_PREFIX}.current"
+OVERRIDE_FILE="${DEV_HOME}/${PROJECT_PREFIX}.compose.yml"
+
+# Set by select_site.
+VERSION=''
+DB=''
+BRANCH=''
+PROJECT=''
+CORE_DIR=''
+PUBLIC=''
+
+# ---------------------------------------------------------------------------
+# Messages
+# ---------------------------------------------------------------------------
+
+say() {
+    printf '%s\n' "$*"
+}
+
+step() {
+    printf '\n==> %s\n' "$*"
+}
+
+# Every failure ends here: one plain sentence that says what to do.
+fail() {
+    printf '\n%s\n' "$*" >&2
+    exit 1
+}
+
+usage() {
+    cat <<EOF
+Usage: bin/dev <command>
+
+  up <version> [--db=pgsql|mariadb]   Start a site of that version (${VERSIONS}).
+                                      Fetches what is missing and installs the
+                                      site if it is new. PostgreSQL by default.
+  upgrade                             Run the upgrade and clear the caches.
+  phpunit                             Run this plugin's PHPUnit tests.
+  behat                               Run this plugin's Behat tests.
+  seed [--rows=N]                     Fill the site with made-up AI requests
+                                      (3000 if no number is given).
+  stop                                Stop the site and keep its data.
+  down                                Remove the site's containers and data,
+                                      after asking.
+
+One site runs at a time, on ${SITE_URL}. Starting another version keeps the
+data of the first one.
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Checks
+# ---------------------------------------------------------------------------
+
+need_tools() {
+    command -v git >/dev/null 2>&1 \
+        || fail 'Git is not installed. Install the Xcode command line tools with "xcode-select --install", then run this command again.'
+    command -v docker >/dev/null 2>&1 \
+        || fail 'Docker is not installed. Install Docker Desktop, start it, then run this command again.'
+    docker info >/dev/null 2>&1 \
+        || fail 'Docker is not running. Start Docker Desktop, wait until it says it is running, then run this command again.'
+    docker compose version >/dev/null 2>&1 \
+        || fail 'Docker Compose is missing. Update Docker Desktop, then run this command again.'
+}
+
+free_gb() {
+    local dir="$1"
+    while [ ! -d "$dir" ]; do
+        dir="$(dirname "$dir")"
+    done
+    df -Pk "$dir" | awk 'NR == 2 { printf "%d", $4 / 1048576 }'
+}
+
+need_space() {
+    local wanted="$1" free
+    free="$(free_gb "$DEV_HOME")"
+    if [ "${free:-0}" -lt "$wanted" ]; then
+        fail "The disk is full: only ${free:-0} GB is free and this needs ${wanted} GB. Free some space, then run this command again."
+    fi
+}
+
+port_in_use() {
+    (exec 3<>"/dev/tcp/127.0.0.1/${WEB_PORT}") 2>/dev/null
+}
+
+# Runs a command, shows its output and keeps a copy in a log outside the repository.
+run_logged() {
+    local log="$1"
+    shift
+    mkdir -p "$LOG_DIR"
+    "$@" 2>&1 | tee "$log"
+    return "${PIPESTATUS[0]}"
+}
+
+# Turns the usual causes of a failure into the sentence that says what to do.
+explain_failure() {
+    local log="$1" fallback="$2"
+    if grep -qi 'no space left on device' "$log" 2>/dev/null; then
+        fail 'The disk is full. Free some space on this computer, and in Docker Desktop under "Troubleshoot > Clean / Purge data" if needed, then run this command again.'
+    fi
+    if grep -qiE 'port is already allocated|address already in use|ports are not available' "$log" 2>/dev/null; then
+        fail "Port ${WEB_PORT} is in use by another program. Close that program, then run this command again."
+    fi
+    if grep -qiE 'cannot connect to the docker daemon|is the docker daemon running' "$log" 2>/dev/null; then
+        fail 'Docker is not running. Start Docker Desktop, wait until it says it is running, then run this command again.'
+    fi
+    if grep -qiE 'could not resolve host|network is unreachable|connection timed out|tls handshake timeout|failed to connect to' "$log" 2>/dev/null; then
+        fail 'The download failed. Check the internet connection, then run this command again.'
+    fi
+    fail "$fallback"
+}
+
+# ---------------------------------------------------------------------------
+# Which site
+# ---------------------------------------------------------------------------
+
+select_site() {
+    VERSION="$1"
+    DB="$2"
+    case "$VERSION" in
+        4.5) BRANCH='MOODLE_405_STABLE' ;;
+        5.1) BRANCH='MOODLE_501_STABLE' ;;
+        5.2) BRANCH='MOODLE_502_STABLE' ;;
+        5.3) BRANCH='MOODLE_503_STABLE' ;;
+        *) fail "\"${VERSION}\" is not a version this script knows. Use ${VERSIONS}, for example: bin/dev up 5.3" ;;
+    esac
+    case "$DB" in
+        pgsql | mariadb) ;;
+        *) fail "\"${DB}\" is not a database this script knows. Use --db=pgsql or --db=mariadb." ;;
+    esac
+    PROJECT="${PROJECT_PREFIX}-${VERSION//./}-${DB}"
+    CORE_DIR="${DEV_HOME}/moodle-${VERSION}"
+    # From 5.1 the web files are under public/.
+    if [ -d "${CORE_DIR}/public" ]; then
+        PUBLIC='public/'
+    else
+        PUBLIC=''
+    fi
+}
+
+# The site that "up" started last.
+select_current_site() {
+    local version='' db=''
+    if [ -f "$STATE_FILE" ]; then
+        read -r version db < "$STATE_FILE" || true
+    fi
+    if [ -z "$version" ] || [ -z "$db" ]; then
+        fail 'There is no current site. Start one first, for example: bin/dev up 5.3'
+    fi
+    select_site "$version" "$db"
+}
+
+db_label() {
+    if [ "$DB" = 'mariadb' ]; then
+        printf 'MariaDB %s' "$MARIADB_VERSION"
+    else
+        printf 'PostgreSQL %s' "$PGSQL_VERSION"
+    fi
+}
+
+running_projects() {
+    docker ps --filter 'label=com.docker.compose.project' \
+        --format '{{.Label "com.docker.compose.project"}}' 2>/dev/null \
+        | sort -u | grep "^${PROJECT_PREFIX}-" || true
+}
+
+kept_projects() {
+    docker ps -a --filter 'label=com.docker.compose.project' \
+        --format '{{.Label "com.docker.compose.project"}}' 2>/dev/null \
+        | sort -u | grep "^${PROJECT_PREFIX}-" || true
+}
+
+web_is_running() {
+    [ -n "$(docker ps -q \
+        --filter "label=com.docker.compose.project=${PROJECT}" \
+        --filter 'label=com.docker.compose.service=webserver' \
+        --filter 'status=running' 2>/dev/null)" ]
+}
+
+need_running_site() {
+    need_tools
+    select_current_site
+    web_is_running \
+        || fail "The site is not running. Start it first with: bin/dev up ${VERSION} --db=${DB}"
+}
+
+# ---------------------------------------------------------------------------
+# Docker Compose, through moodle-docker
+# ---------------------------------------------------------------------------
+
+# One more Compose file, added after those of moodle-docker. It mounts this
+# repository into the site, read-only, and keeps the database and the site's
+# files in named volumes so that they outlive the containers.
+write_override() {
+    cat > "$OVERRIDE_FILE" <<'EOF'
+# Written by bin/dev of local_aiusageguard on every run. Do not edit.
+services:
+  webserver:
+    volumes:
+      - "${ALB_DEV_PLUGIN_SOURCE}:/var/www/html/${ALB_DEV_PLUGIN_TARGET}:ro"
+      - "moodledata:/var/www/moodledata"
+  selenium:
+    volumes:
+      - "${ALB_DEV_PLUGIN_SOURCE}:/var/www/html/${ALB_DEV_PLUGIN_TARGET}:ro"
+  db:
+    volumes:
+      - "dbdata:${ALB_DEV_DB_DATA}"
+volumes:
+  moodledata:
+  dbdata:
+EOF
+}
+
+compose() {
+    # Nothing from the caller's shell may change the site.
+    unset MOODLE_DOCKER_DB_PORT MOODLE_DOCKER_BROWSER MOODLE_DOCKER_APP_PATH \
+        MOODLE_DOCKER_APP_VERSION MOODLE_DOCKER_APP_RUNTIME MOODLE_DOCKER_SELENIUM_VNC_PORT \
+        MOODLE_DOCKER_PHPUNIT_EXTERNAL_SERVICES MOODLE_DOCKER_BBB_MOCK MOODLE_DOCKER_MATRIX_MOCK \
+        MOODLE_DOCKER_MLBACKEND MOODLE_DOCKER_BEHAT_FAILDUMP MOODLE_DOCKER_WEB_HOST \
+        MOODLE_DOCKER_TIMEOUT_FACTOR
+
+    export COMPOSE_PROJECT_NAME="$PROJECT"
+    export MOODLE_DOCKER_WWWROOT="$CORE_DIR"
+    export MOODLE_DOCKER_DB="$DB"
+    export MOODLE_DOCKER_PHP_VERSION="$PHP_VERSION"
+    # Reachable from this computer only.
+    export MOODLE_DOCKER_WEB_PORT="127.0.0.1:${WEB_PORT}"
+    export ALB_DEV_PLUGIN_SOURCE="$REPO_DIR"
+    export ALB_DEV_PLUGIN_TARGET="${PUBLIC}${PLUGIN_PATH}"
+    if [ "$DB" = 'mariadb' ]; then
+        export MOODLE_DOCKER_DB_VERSION="$MARIADB_VERSION"
+        export ALB_DEV_DB_DATA='/var/lib/mysql'
+    else
+        export MOODLE_DOCKER_DB_VERSION="$PGSQL_VERSION"
+        export ALB_DEV_DB_DATA='/var/lib/postgresql/data'
+    fi
+
+    "${DOCKER_DIR}/bin/moodle-docker-compose" -f "$OVERRIDE_FILE" "$@"
+}
+
+# Runs a command in the web container as the web server's user. Composer,
+# which the test tools call, gets a folder that this user may write in.
+in_web() {
+    compose exec -T -u www-data -e COMPOSER_HOME=/tmp/composer webserver "$@" < /dev/null
+}
+
+# 0: the site is installed. 3: the database is empty. 4: no database yet.
+probe_database() {
+    compose exec -T webserver php 2>/dev/null <<'EOF'
+<?php
+$type = getenv('MOODLE_DOCKER_DBTYPE');
+$name = getenv('MOODLE_DOCKER_DBNAME');
+$user = getenv('MOODLE_DOCKER_DBUSER');
+$pass = getenv('MOODLE_DOCKER_DBPASS');
+try {
+    if ($type === 'pgsql') {
+        $link = @pg_connect("host=db dbname={$name} user={$user} password={$pass} connect_timeout=3");
+        if (!$link) {
+            exit(4);
+        }
+        $result = pg_query($link, "SELECT to_regclass('m_config') AS found");
+        $found = $result && pg_fetch_result($result, 0, 'found') !== null;
+    } else {
+        mysqli_report(MYSQLI_REPORT_OFF);
+        $link = @mysqli_connect('db', $user, $pass, $name);
+        if (!$link) {
+            exit(4);
+        }
+        $result = mysqli_query($link, "SHOW TABLES LIKE 'm\\_config'");
+        $found = $result && mysqli_num_rows($result) > 0;
+    }
+} catch (Throwable $e) {
+    exit(4);
+}
+exit($found ? 0 : 3);
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Fetching
+# ---------------------------------------------------------------------------
+
+fetch_moodle_docker() {
+    local log="${LOG_DIR}/fetch.log" head=''
+    if [ -d "${DOCKER_DIR}/.git" ]; then
+        head="$(git -C "$DOCKER_DIR" rev-parse HEAD 2>/dev/null || true)"
+        if [ "$head" = "$MOODLE_DOCKER_COMMIT" ]; then
+            return 0
+        fi
+    elif [ -e "$DOCKER_DIR" ]; then
+        fail "The folder ${DOCKER_DIR} is not a copy of moodle-docker. Delete that folder, then run this command again."
+    fi
+
+    step "Fetching moodle-docker at ${MOODLE_DOCKER_COMMIT:0:7}"
+    need_space "$FETCH_FREE_GB"
+    mkdir -p "$DOCKER_DIR"
+    if [ ! -d "${DOCKER_DIR}/.git" ]; then
+        git -C "$DOCKER_DIR" init -q \
+            && git -C "$DOCKER_DIR" remote add origin "$MOODLE_DOCKER_REPO" \
+            || fail "Git could not prepare ${DOCKER_DIR}. Delete that folder, then run this command again."
+    fi
+    run_logged "$log" git -C "$DOCKER_DIR" fetch -q --depth 1 origin "$MOODLE_DOCKER_COMMIT" \
+        || explain_failure "$log" 'moodle-docker could not be fetched. Check the internet connection, then run this command again.'
+    git -C "$DOCKER_DIR" checkout -q --detach FETCH_HEAD \
+        || fail "The folder ${DOCKER_DIR} has changes that are in the way. Delete that folder, then run this command again."
+}
+
+fetch_core() {
+    local log="${LOG_DIR}/fetch.log"
+    if [ -f "${CORE_DIR}/config-dist.php" ]; then
+        return 0
+    fi
+    if [ -e "$CORE_DIR" ]; then
+        fail "The folder ${CORE_DIR} is incomplete. Delete that folder, then run this command again."
+    fi
+
+    step "Fetching the code of version ${VERSION} (a shallow clone of ${BRANCH}, this takes a few minutes)"
+    need_space "$FETCH_FREE_GB"
+    run_logged "$log" git clone --depth 1 --branch "$BRANCH" "$CORE_REPO" "$CORE_DIR" \
+        || explain_failure "$log" "The code of version ${VERSION} could not be fetched. Check the internet connection, delete ${CORE_DIR} if it exists, then run this command again."
+}
+
+prepare_core() {
+    local mount
+
+    # The clone may be new: look again for public/.
+    select_site "$VERSION" "$DB"
+
+    if [ ! -f "${CORE_DIR}/config.php" ]; then
+        cp "${DOCKER_DIR}/config.docker-template.php" "${CORE_DIR}/config.php" \
+            || fail "The file ${CORE_DIR}/config.php could not be written. Check that you may write in ${DEV_HOME}, then run this command again."
+    fi
+
+    # The empty folder that this repository is mounted on. Nothing is copied into it.
+    mount="${CORE_DIR}/${PUBLIC}${PLUGIN_PATH}"
+    if [ -L "$mount" ]; then
+        fail "${mount} is a symbolic link. Remove it, then run this command again."
+    fi
+    mkdir -p "$mount" \
+        || fail "The folder ${mount} could not be made. Check that you may write in ${DEV_HOME}, then run this command again."
+    if [ -n "$(ls -A "$mount" 2>/dev/null)" ]; then
+        fail "The folder ${mount} already holds files, and this repository must be mounted there. Empty that folder, then run this command again."
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+load_admin_password() {
+    local file line value=''
+    for file in "${REPO_DIR}/.env" "${REPO_DIR}/.env.example"; do
+        if [ -f "$file" ]; then
+            line="$(grep -E '^ALB_DEV_ADMIN_PASSWORD=' "$file" | tail -n 1)"
+            value="${line#ALB_DEV_ADMIN_PASSWORD=}"
+            if [ -n "$value" ]; then
+                break
+            fi
+        fi
+    done
+    [ -n "$value" ] \
+        || fail 'The local administrator password is missing. Put the line ALB_DEV_ADMIN_PASSWORD=... back in .env.example, then run this command again.'
+    ADMIN_PASSWORD="$value"
+}
+
+stop_other_sites() {
+    local other
+    for other in $(running_projects); do
+        if [ "$other" != "$PROJECT" ]; then
+            step "Stopping the site that is running (${other}); its data is kept"
+            docker compose -p "$other" stop \
+                || fail "The running site ${other} could not be stopped. Stop it in Docker Desktop, then run this command again."
+        fi
+    done
+}
+
+wait_for_site() {
+    local tries=0 state=4
+    step 'Waiting for the database'
+    while [ "$tries" -lt 60 ]; do
+        probe_database
+        state=$?
+        if [ "$state" -eq 0 ] || [ "$state" -eq 3 ]; then
+            return "$state"
+        fi
+        tries=$((tries + 1))
+        sleep 2
+    done
+    fail "The database did not start within two minutes. Look at it with \"docker compose -p ${PROJECT} logs db\", then run this command again."
+}
+
+install_site() {
+    local log="${LOG_DIR}/install-${PROJECT}.log"
+    step "Installing the site (the output is also kept in ${log})"
+    run_logged "$log" in_web php admin/cli/install_database.php \
+        --agree-license \
+        --fullname="Local test site ${VERSION}" \
+        --shortname="local${VERSION//./}" \
+        --summary='A local site for testing a plugin.' \
+        --adminuser="$ADMIN_USER" \
+        --adminpass="$ADMIN_PASSWORD" \
+        --adminemail='admin@example.com' \
+        || explain_failure "$log" "The site could not be installed. Read the lines above; to start again from nothing, run \"bin/dev down\" and then \"bin/dev up ${VERSION} --db=${DB}\"."
+}
+
+cmd_up() {
+    local version='' db='pgsql' arg log state
+
+    for arg in "$@"; do
+        case "$arg" in
+            --db=*) db="${arg#--db=}" ;;
+            -*) fail "\"${arg}\" is not an option of \"up\". Use: bin/dev up 5.3 [--db=pgsql|mariadb]" ;;
+            *)
+                [ -z "$version" ] || fail 'Give one version only, for example: bin/dev up 5.3'
+                version="$arg"
+                ;;
+        esac
+    done
+    [ -n "$version" ] || fail "Say which version to start (${VERSIONS}), for example: bin/dev up 5.3"
+
+    select_site "$version" "$db"
+    need_tools
+    load_admin_password
+
+    mkdir -p "$DEV_HOME" "$LOG_DIR" \
+        || fail "The folder ${DEV_HOME} could not be made. Set ALB_DEV_HOME to a folder you may write in, then run this command again."
+    need_space "$START_FREE_GB"
+
+    fetch_moodle_docker
+    fetch_core
+    prepare_core
+    write_override
+
+    stop_other_sites
+    if ! web_is_running && port_in_use; then
+        fail "Port ${WEB_PORT} is in use by another program. Close that program, then run this command again."
+    fi
+
+    step "Starting version ${VERSION} with $(db_label) and PHP ${PHP_VERSION}"
+    log="${LOG_DIR}/up.log"
+    run_logged "$log" compose up -d \
+        || explain_failure "$log" 'Docker could not start the site. Read the lines above, fix what they name, then run this command again.'
+    printf '%s %s\n' "$VERSION" "$DB" > "$STATE_FILE"
+
+    wait_for_site
+    state=$?
+    if [ "$state" -eq 3 ]; then
+        install_site
+    else
+        say 'The site is already installed; its data is kept.'
+    fi
+
+    cat <<EOF
+
+The site is ready: ${SITE_URL}
+Sign in as "${ADMIN_USER}" with the password "${ADMIN_PASSWORD}".
+It is version ${VERSION} with $(db_label), with developer debugging on, and only this computer can reach it.
+EOF
+}
+
+cmd_upgrade() {
+    need_running_site
+    step "Upgrading the site (version ${VERSION})"
+    in_web php admin/cli/upgrade.php --non-interactive \
+        || fail 'The upgrade failed. Read the lines above, fix what they name, then run "bin/dev upgrade" again.'
+    step 'Clearing the caches'
+    in_web php admin/cli/purge_caches.php \
+        || fail 'The caches could not be cleared. Read the lines above, then run "bin/dev upgrade" again.'
+    say 'The site is upgraded and its caches are clear.'
+}
+
+cmd_phpunit() {
+    need_running_site
+    step "Preparing PHPUnit (version ${VERSION}; the first time takes several minutes)"
+    in_web php "${PUBLIC}admin/tool/phpunit/cli/init.php" \
+        || fail 'PHPUnit could not be prepared. Read the lines above, fix what they name, then run "bin/dev phpunit" again.'
+    step "Running the PHPUnit tests of ${PLUGIN_COMPONENT}"
+    in_web vendor/bin/phpunit --testsuite "${PLUGIN_COMPONENT}_testsuite" \
+        || fail 'The PHPUnit tests did not pass. Read the failures above, fix them, then run "bin/dev phpunit" again.'
+}
+
+cmd_behat() {
+    need_running_site
+    step "Preparing Behat (version ${VERSION}; the first time takes several minutes)"
+    in_web php "${PUBLIC}admin/tool/behat/cli/init.php" \
+        || fail 'Behat could not be prepared. Read the lines above, fix what they name, then run "bin/dev behat" again.'
+    step "Running the Behat tests of ${PLUGIN_COMPONENT}"
+    in_web php "${PUBLIC}admin/tool/behat/cli/run.php" --tags="@${PLUGIN_COMPONENT}" \
+        || fail 'The Behat tests did not pass. Read the failures above, fix them, then run "bin/dev behat" again.'
+}
+
+cmd_seed() {
+    local rows='3000' arg
+    for arg in "$@"; do
+        case "$arg" in
+            --rows=*) rows="${arg#--rows=}" ;;
+            *) fail "\"${arg}\" is not an option of \"seed\". Use: bin/dev seed [--rows=3000]" ;;
+        esac
+    done
+    case "$rows" in
+        '' | *[!0-9]*) fail "\"${rows}\" is not a number of rows. Use a whole number, for example: bin/dev seed --rows=3000" ;;
+    esac
+
+    need_running_site
+    step "Filling the site with made-up AI requests (version ${VERSION})"
+    in_web php "${PUBLIC}${PLUGIN_PATH}/bin/seed.php" --rows="$rows" \
+        || fail 'The made-up requests could not be written. Read the lines above, fix what they name, then run "bin/dev seed" again.'
+}
+
+cmd_stop() {
+    need_tools
+    select_current_site
+    step "Stopping version ${VERSION} ($(db_label)); its data is kept"
+    docker compose -p "$PROJECT" stop \
+        || fail 'The site could not be stopped. Stop its containers in Docker Desktop.'
+    say "The site is stopped. Start it again with: bin/dev up ${VERSION} --db=${DB}"
+}
+
+cmd_down() {
+    local answer='' others
+    need_tools
+    select_current_site
+
+    printf 'Remove the containers and ALL data of the version %s site (%s)? Type "yes" to go on: ' \
+        "$VERSION" "$(db_label)"
+    read -r answer || true
+    if [ "$answer" != 'yes' ]; then
+        say 'Nothing was removed.'
+        return 0
+    fi
+
+    step "Removing the containers and the data of version ${VERSION} ($(db_label))"
+    docker compose -p "$PROJECT" down --volumes \
+        || fail 'The site could not be removed. Remove its containers and volumes in Docker Desktop.'
+    rm -f "$STATE_FILE"
+    say "The site is removed. The code in ${DEV_HOME} is kept."
+
+    others="$(kept_projects | tr '\n' ' ')"
+    if [ -n "${others// /}" ]; then
+        say "Other sites still have their data: ${others}"
+        say 'To remove one of them, start it with "bin/dev up" and then run "bin/dev down".'
+    fi
+}
+
+# ---------------------------------------------------------------------------
+
+command="${1:-}"
+[ "$#" -gt 0 ] && shift
+
+case "$command" in
+    up) cmd_up "$@" ;;
+    upgrade) cmd_upgrade ;;
+    phpunit) cmd_phpunit ;;
+    behat) cmd_behat ;;
+    seed) cmd_seed "$@" ;;
+    stop) cmd_stop ;;
+    down) cmd_down ;;
+    '' | help | -h | --help) usage ;;
+    *)
+        usage >&2
+        fail "\"${command}\" is not a command of bin/dev. Use one of the commands above."
+        ;;
+esac
